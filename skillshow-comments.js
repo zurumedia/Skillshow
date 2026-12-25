@@ -345,6 +345,7 @@
       return {
         ...comment,
         reaction_count: matching.length,
+        reactors: matching,
         reacted_by_me: !!user && matching.some(
           reaction => reaction.user_id === user.id
         )
@@ -401,7 +402,7 @@
 
             ${count ? `
               <span class="ss-comment-reaction-count">
-                <span>🔵</span> ${count}
+                <span onclick="SkillshowComments.who('${Number(postId)}','${id}')" style="cursor:pointer">${[...new Set((comment.reactors||[]).map(r=>EMO[r.reaction]||'👍'))].join('')} ${count}</span>
               </span>` : ''}
           </div>
 
@@ -540,52 +541,47 @@
     }
   }
 
-  async function react(postId, commentId) {
-    const user = app.me;
+  const EMO = { like: '👍', love: '❤️', haha: '😂', wow: '😮', sad: '😢', angry: '😡' };
 
-    if (!user) {
-      notify('Please sign in to react.');
-      return;
+  function pickReaction(postId, commentId) {
+    sheetOpen('<h3>React</h3><div style="display:flex;justify-content:space-between">' +
+      Object.keys(EMO).map(k => `<button type="button" aria-label="${k}" style="font-size:32px;background:none;border:0;padding:6px" onclick="closeNew();SkillshowComments.react('${postId}','${commentId}','${k}')">${EMO[k]}</button>`).join('') + '</div>');
+  }
+
+  async function react(postId, commentId, kind) {
+    if (!app.me) return notify('Please sign in to react.');
+    if (!kind) return pickReaction(postId, commentId);
+    const comment = (app.cdata[postId] || []).find(x => String(x.id) === String(commentId));
+    const old = ((comment && comment.reactors) || []).find(r => r.user_id === app.me.id);
+    const table = () => sb.from('comment_reactions');
+    const mine = q => q.eq('comment_id', Number(commentId)).eq('user_id', app.me.id);
+    const add = reaction => table().insert({ comment_id: Number(commentId), user_id: app.me.id, reaction });
+    let { error } = await mine(table().delete());
+    if (!error && (!old || old.reaction !== kind)) {
+      ({ error } = await add(kind));
+      if (error && old) await add(old.reaction);
     }
-
-    const { data: existing, error: findError } = await sb
-      .from('comment_reactions')
-      .select('comment_id')
-      .eq('comment_id', Number(commentId))
-      .eq('user_id', user.id)
-      .maybeSingle();
-
-    if (findError) {
-      console.error('Could not check reaction:', findError);
-      notify('Reactions are not ready yet. Check the database setup.');
-      return;
-    }
-
-    let error;
-
-    if (existing) {
-      ({ error } = await sb
-        .from('comment_reactions')
-        .delete()
-        .eq('comment_id', Number(commentId))
-        .eq('user_id', user.id));
-    } else {
-      ({ error } = await sb
-        .from('comment_reactions')
-        .insert({
-          comment_id: Number(commentId),
-          user_id: user.id,
-          reaction: 'like'
-        }));
-    }
-
-    if (error) {
-      console.error('Could not update reaction:', error);
-      notify('Could not update reaction.');
-      return;
-    }
-
+    if (error) notify('Could not update reaction.');
     await refresh(postId);
+  }
+
+  async function who(postId, commentId) {
+    const comment = (app.cdata[postId] || []).find(x => String(x.id) === String(commentId));
+    const list = (comment && comment.reactors) || [];
+    if (!list.length) return;
+    const { data, error } = await sb.from('profiles').select('id,full_name,avatar_url').in('id', list.map(r => r.user_id));
+    if (error) return notify('Could not load reactions.');
+    sheetOpen(`<h3>Reactions (${list.length})</h3>` + (data || []).map(p => {
+      const r = list.find(x => x.user_id === p.id);
+      return `<div class="lr" onclick="closeNew();openUser('${esc(p.id)}')"><div class="av">${avt(p.avatar_url, p.full_name)}</div><b style="flex:1">${esc(p.full_name)}</b><span style="font-size:22px">${EMO[r.reaction] || '👍'}</span></div>`;
+    }).join(''));
+  }
+
+  let sending = false;
+  async function submitOnce(postId, parentId) {
+    if (sending) return;
+    sending = true;
+    try { await submit(postId, parentId); } finally { sending = false; }
   }
 
   async function share(postId, commentId) {
@@ -623,9 +619,10 @@
     refresh,
     reply,
     react,
+    who,
     share,
-    submitComment: postId => submit(postId),
-    submitReply: (postId, commentId) => submit(postId, commentId)
+    submitComment: postId => submitOnce(postId),
+    submitReply: (postId, commentId) => submitOnce(postId, commentId)
   };
 
   // Keep compatibility with the existing Skillshow feed.
